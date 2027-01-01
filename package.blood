@@ -4,5 +4,8 @@ Package {
     version: "0.1.0"
     entry: "score.main"
     caps: [.Fs, .Env, .Stdio, .Clock]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: []
+        common: Link { c_sources: ["c/android_shim.c"] }
+    }
 }

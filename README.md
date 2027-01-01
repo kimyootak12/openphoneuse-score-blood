@@ -29,6 +29,27 @@ Scoring follows the original rules exactly: a `guard` item only earns points onc
 scored; a judge override (in `scores.json`) wins over the automatic score; an unjudged item
 (`score: null`) leaves the task pending; scores are clamped to 0..1.
 
+## Android APK
+
+`android/` is a tiny Android shell around the Blood-compiled scorer. The scoring core is the
+same Blood package built for `aarch64-unknown-linux-android28` (NDK API 28+) and shipped as
+`lib/arm64-v8a/libblood_score.so`; the app extracts it and executes it, showing the exact output.
+
+- Download: [BloodScore.apk](https://github.com/kimyootak12/openphoneuse-score-blood/releases/download/v0.1.0/BloodScore.apk) (263 KB, Android 9+, arm64)
+- Buttons: `Report: two demo runs`, `Report: with judge scores`, `Packets: blind judge files`
+- It runs on bundled demo runs (a copy of the parity fixtures in `android/assets/demo`); it does
+  not read our phone yet — OpenPhoneUse itself is a Kotlin app.
+
+Build it (Blood 0.0.30, JDK 21, Android SDK platform 35 + build-tools 35.0.0 + NDK 27.2.12479018):
+
+```sh
+./android/build-apk.sh            # -> android/build/BloodScore.apk
+adb install -r android/build/BloodScore.apk
+```
+
+`c/android_shim.c` adds the `copy_file_range` symbol that Blood 0.0.30's std links on Android
+but the NDK API 28 libc stub lacks (a plain pread/pwrite fallback; empty on other hosts).
+
 ## Parity
 
 ```sh
