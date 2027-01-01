@@ -775,6 +775,19 @@ priv fn cmd_report(
 // ----------------------------------------------------------------------- CLI
 
 priv fn run_cli(args: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, CliFault } {
+    if !args.is_empty() {
+        if args[0] == "agent" {
+            try {
+                agent_cli()?
+            } catch {
+                std.json.Bad { .. } => fail CliFault.Usage { msg: "gummy agent: invalid JSON", code: 1u8 },
+                std.Malformed { .. } => fail CliFault.Usage { msg: "gummy agent: bad input text", code: 1u8 },
+                std.io.TooLong { .. } => fail CliFault.Usage { msg: "gummy agent: line too long", code: 1u8 },
+                std.sys.IoError { .. } => fail CliFault.Usage { msg: "gummy agent: input ended", code: 1u8 },
+            }
+            return ()
+        }
+    }
     let cmd: str = ""
     let have_cmd: bool = false
     let dirs: Vec<str> = Vec.new<str>()

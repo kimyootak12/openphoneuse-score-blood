@@ -24,7 +24,7 @@ export ANDROID_HOME
 
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen" "$OUT/pkg/lib/arm64-v8a"
 
-echo "==> Blood: build android-arm64 scorer"
+echo "==> Blood: build android-arm64 brain (score + agent)"
 ( cd "$PKG_ROOT" && blood build --target android-arm64 -o "$OUT/libblood_score.so" )
 cp "$OUT/libblood_score.so" "$OUT/pkg/lib/arm64-v8a/libblood_score.so"
 
@@ -41,7 +41,7 @@ echo "==> aapt2: compile resources, link manifest + assets"
 echo "==> javac"
 "$JAVA_HOME/bin/javac" -source 8 -target 8 -Xlint:-options -bootclasspath "$PLATFORM" \
     -d "$OUT/classes" \
-    "$HERE/src/com/kimyootak/gummy/MainActivity.java" \
+    $(find "$HERE/src" -name '*.java') \
     "$OUT/gen/com/kimyootak/gummy/R.java"
 
 echo "==> d8"
