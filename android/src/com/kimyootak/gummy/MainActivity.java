@@ -1,4 +1,4 @@
-package com.kimyootak.bloodscore;
+package com.kimyootak.gummy;
 
 import android.app.Activity;
 import android.graphics.Typeface;
@@ -48,8 +48,8 @@ public class MainActivity extends Activity {
         int pad = dp(12);
         root.setPadding(pad, pad, pad, pad);
 
-        root.addView(label("Blood Score · OpenPhoneUse", 22, true, null));
-        root.addView(label("OpenPhoneUse bench/score.py rewritten in Blood 0.0.30.\n"
+        root.addView(label("gummy", 24, true, null));
+        root.addView(label("OpenPhoneUse bench/score.py, rewritten in Blood 0.0.30.\n"
                 + "The scoring core is a Blood cross-compiled aarch64-linux-android28 binary (libblood_score.so); "
                 + "these buttons run it on bundled demo runs and show its exact output.", 13, false, null));
 

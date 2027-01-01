@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Blood Score APK from the Blood package in the parent directory.
+# Builds the gummy APK from the Blood package in the parent directory.
 #
 #   ./build-apk.sh [OUT_DIR]
 #
@@ -28,19 +28,21 @@ echo "==> Blood: build android-arm64 scorer"
 ( cd "$PKG_ROOT" && blood build --target android-arm64 -o "$OUT/libblood_score.so" )
 cp "$OUT/libblood_score.so" "$OUT/pkg/lib/arm64-v8a/libblood_score.so"
 
-echo "==> aapt2: link manifest + assets"
+echo "==> aapt2: compile resources, link manifest + assets"
+"$BT/aapt2" compile --dir "$HERE/res" -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" \
     -I "$PLATFORM" \
     --manifest "$HERE/AndroidManifest.xml" \
     -A "$HERE/assets" \
+    "$OUT/res.zip" \
     --java "$OUT/gen" \
     --min-sdk-version 28 --target-sdk-version 35
 
 echo "==> javac"
 "$JAVA_HOME/bin/javac" -source 8 -target 8 -Xlint:-options -bootclasspath "$PLATFORM" \
     -d "$OUT/classes" \
-    "$HERE/src/com/kimyootak/bloodscore/MainActivity.java" \
-    "$OUT/gen/com/kimyootak/bloodscore/R.java"
+    "$HERE/src/com/kimyootak/gummy/MainActivity.java" \
+    "$OUT/gen/com/kimyootak/gummy/R.java"
 
 echo "==> d8"
 "$BT/d8" --lib "$PLATFORM" --min-api 28 --output "$OUT/dex" \
@@ -58,7 +60,7 @@ if [ ! -f "$OUT/debug.keystore" ]; then
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Blood Score, O=kimyootak12"
 fi
 "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --key-pass pass:android \
-    --out "$OUT/BloodScore.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify "$OUT/BloodScore.apk"
-"$BT/aapt2" dump badging "$OUT/BloodScore.apk" | head -4
-ls -la "$OUT/BloodScore.apk"
+    --out "$OUT/gummy.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify "$OUT/gummy.apk"
+"$BT/aapt2" dump badging "$OUT/gummy.apk" | head -5
+ls -la "$OUT/gummy.apk"
