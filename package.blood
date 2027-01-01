@@ -1,0 +1,8 @@
+/// OpenPhoneUse's benchmark scorer (`bench/score.py`) rewritten in Blood.
+Package {
+    name: "score"
+    version: "0.1.0"
+    entry: "score.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    ffi: Ffi {}
+}

@@ -1,0 +1,960 @@
+/// OpenPhoneUse's `bench/score.py` rewritten in Blood: blind judge packets and
+/// comparison reports for graded benchmark runs (`bench/run.py --suite v2`).
+///
+///     score packets RUN_DIR [RUN_DIR ...] --out JUDGE_DIR
+///     score report  RUN_DIR [RUN_DIR ...] [--judge JUDGE_DIR] [--out FILE]
+namespace score
+
+priv const MAX_JSON_BYTES: u64 = 268_435_456
+
+priv struct Item {
+    id: str,
+    kind: str,
+    points: f64,
+    points_text: str,
+    score: Option<f64>,
+    score_text: str,
+    guard: bool,
+    rule: str,
+}
+
+priv struct Fact {
+    key: str,
+    text: str,
+}
+
+priv struct Row {
+    id: str,
+    prompt: str,
+    category: str,
+    difficulty: str,
+    wall_s: f64,
+    wall_text: str,
+    turns: f64,
+    turns_text: str,
+    rubric: Vec<Item>,
+    has_rubric: bool,
+    facts: Vec<Fact>,
+    reply: Option<str>,
+    evidence: Vec<str>,
+    stopped: Option<str>,
+    timed_out: bool,
+}
+
+priv struct Run {
+    model: Option<str>,
+    rows: Vec<Row>,
+}
+
+@derive(Copy)
+priv enum ScoreVal {
+    Null,
+    Num { x: f64 },
+}
+
+priv struct Judged {
+    values: Map<str, ScoreVal>,
+    note: Option<str>,
+}
+
+priv struct JudgeKey {
+    tasks: Map<str, Map<str, str>>,
+}
+
+priv struct JudgeScores {
+    tasks: Map<str, Map<str, Judged>>,
+}
+
+@derive(Copy)
+priv struct TaskScore {
+    score: f64,
+    pending: u64,
+}
+
+priv struct LabelDir {
+    label: str,
+    dir: str,
+}
+
+priv struct KeyEntry {
+    tid: str,
+    entries: Vec<LabelDir>,
+}
+
+priv struct CategoryScores {
+    name: str,
+    cols: Vec<Vec<f64>>,
+}
+
+priv enum CliFault {
+    Usage { msg: str, code: u8 },
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+/// The Python `f"{value}"` text of a JSON scalar: strings bare, `None` for null,
+/// and a number exactly as the document wrote it.
+priv fn json_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match (c.kind()?) {
+        .Str => c.as_str()?,
+        .Null => "null",
+        .Bool => if c.as_bool()? { "true" } else { "false" },
+        .Number => std.text.from_utf8_lossy(c.raw()?),
+        .Array => std.text.from_utf8_lossy(c.raw()?),
+        .Object => std.text.from_utf8_lossy(c.raw()?),
+    }
+}
+
+/// JSON text for the "Automatic scores" line, where Python prints `None` for null.
+priv fn score_text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Null { "None" } else { json_text(c)? }
+}
+
+priv fn parse_item(it: std.json.Cursor) -> Item fails { std.json.Bad } {
+    let id: str = it.str_or("id", "")?
+    let kind: str = it.str_or("kind", "")?
+    let points: f64 = it.f64_or("points", 0.0)?
+    let points_text: str = match (it.opt_field("points")?) {
+        .Some(c) => json_text(c)?,
+        .None => "0",
+    }
+    let score_cur = it.opt_field("score")?
+    let score: Option<f64> = match score_cur {
+        .Some(c) => if c.kind()? is .Null { Option.None } else { .Some(c.as_f64()?) },
+        .None => Option.None,
+    }
+    let score_text: str = match score_cur {
+        .Some(c) => score_text_of(c)?,
+        .None => "None",
+    }
+    let guard: bool = it.bool_or("guard", false)?
+    let rule: str = it.str_or("rule", "")?
+    Item {
+        id: id,
+        kind: kind,
+        points: points,
+        points_text: points_text,
+        score: score,
+        score_text: score_text,
+        guard: guard,
+        rule: rule,
+    }
+}
+
+priv fn parse_row(row: std.json.Cursor) -> Row fails { std.json.Bad } {
+    let id: str = row.str_or("id", "")?
+    let prompt: str = row.str_or("prompt", "")?
+    let category: str = row.str_or("category", "")?
+    let difficulty: str = match (row.opt_field("difficulty")?) {
+        .Some(c) => json_text(c)?,
+        .None => "",
+    }
+    let wall_s: f64 = row.f64_or("wall_s", 0.0)?
+    let wall_text: str = match (row.opt_field("wall_s")?) {
+        .Some(c) => json_text(c)?,
+        .None => "0",
+    }
+    let turns: f64 = row.f64_or("model_turns", 0.0)?
+    let turns_text: str = match (row.opt_field("model_turns")?) {
+        .Some(c) => json_text(c)?,
+        .None => "0",
+    }
+    let rubric: Vec<Item> = Vec.new<Item>()
+    let rubric_cur = row.opt_field("rubric")?
+    if rubric_cur is .Some(rc) {
+        let rcur: std.json.Cursor = rc
+        if rcur.kind()? is .Array {
+            loop {
+                let .Some(el) = rcur.next_elem()? else { break () }
+                rubric.push(parse_item(el)?)
+            }
+        }
+    }
+    let has_rubric: bool = !rubric.is_empty()
+    let facts: Vec<Fact> = Vec.new<Fact>()
+    let facts_cur = row.opt_field("facts")?
+    if facts_cur is .Some(fc) {
+        let fcur: std.json.Cursor = fc
+        if fcur.kind()? is .Object {
+            loop {
+                let .Some(f) = fcur.next_field()? else { break () }
+                facts.push(Fact { key: f.key_str()?, text: json_text(f.value)? })
+            }
+        }
+    }
+    let reply: Option<str> = match (row.opt_field("reply")?) {
+        .Some(c) => if c.kind()? is .Str { Option.Some(c.as_str()?) } else { Option.None },
+        .None => Option.None,
+    }
+    let evidence: Vec<str> = Vec.new<str>()
+    let evidence_cur = row.opt_field("evidence")?
+    if evidence_cur is .Some(ec) {
+        let ecur: std.json.Cursor = ec
+        if ecur.kind()? is .Array {
+            loop {
+                let .Some(el) = ecur.next_elem()? else { break () }
+                evidence.push(el.as_str()?)
+            }
+        }
+    }
+    let stopped: Option<str> = match (row.opt_field("stopped")?) {
+        .Some(c) => if c.kind()? is .Str { Option.Some(c.as_str()?) } else { Option.None },
+        .None => Option.None,
+    }
+    let timed_out: bool = match (row.opt_field("timed_out")?) {
+        .Some(c) => if c.kind()? is .Bool { c.as_bool()? } else { false },
+        .None => false,
+    }
+    Row {
+        id: id,
+        prompt: prompt,
+        category: category,
+        difficulty: difficulty,
+        wall_s: wall_s,
+        wall_text: wall_text,
+        turns: turns,
+        turns_text: turns_text,
+        rubric: rubric,
+        has_rubric: has_rubric,
+        facts: facts,
+        reply: reply,
+        evidence: evidence,
+        stopped: stopped,
+        timed_out: timed_out,
+    }
+}
+
+priv fn parse_run(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let rows: Vec<Row> = Vec.new<Row>()
+    let results_path: str = std.path.join(dir, "results.json")
+    let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(results_path, MAX_JSON_BYTES)?
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let results: std.json.Cursor = doc.field("results")?
+    loop {
+        let .Some(el) = results.next_elem()? else { break () }
+        rows.push(parse_row(el)?)
+    }
+    let model: Option<str> = Option.None
+    let run_path: str = std.path.join(dir, "run.json")
+    if std.sys.Fs.exists(run_path)? {
+        let mbytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(run_path, MAX_JSON_BYTES)?
+        let mdoc: std.json.Cursor = std.json.Cursor.new(mbytes.view_of())
+        if mdoc.kind()? is .Object {
+            let found: Option<str> = mdoc.opt_str("model")?
+            if found is .Some(m) {
+                if !m.is_empty() { model = .Some(m) }
+            }
+        }
+    }
+    Run { model: model, rows: rows }
+}
+
+priv fn parse_judged(mut c: std.json.Cursor) -> Judged fails { std.json.Bad } {
+    let values: Map<str, ScoreVal> = Map.new<str, ScoreVal>()
+    let note: Option<str> = Option.None
+    if c.kind()? is .Object {
+        loop {
+            let .Some(f) = c.next_field()? else { break () }
+            let key: str = f.key_str()?
+            if key == "_note" {
+                if f.value.kind()? is .Str {
+                    let t: str = f.value.as_str()?
+                    if !t.is_empty() { note = .Some(t) }
+                }
+            } else if f.value.kind()? is .Number {
+                values.insert(key, ScoreVal.Num { x: f.value.as_f64()? })
+            } else {
+                values.insert(key, ScoreVal.Null)
+            }
+        }
+    }
+    Judged { values: values, note: note }
+}
+
+priv fn parse_judge_key(path: str) -> JudgeKey needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, MAX_JSON_BYTES)?
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let tasks: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>()
+    if doc.kind()? is .Object {
+        loop {
+            let .Some(tf) = doc.next_field()? else { break () }
+            let tid: str = tf.key_str()?
+            let labels: Map<str, str> = Map.new<str, str>()
+            let lcur: std.json.Cursor = tf.value
+            if lcur.kind()? is .Object {
+                loop {
+                    let .Some(lf) = lcur.next_field()? else { break () }
+                    labels.insert(lf.key_str()?, lf.value.as_str()?)
+                }
+            }
+            tasks.insert(tid, labels)
+        }
+    }
+    JudgeKey { tasks: tasks }
+}
+
+priv fn parse_judge_scores(path: str) -> JudgeScores needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, MAX_JSON_BYTES)?
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let tasks: Map<str, Map<str, Judged>> = Map.new<str, Map<str, Judged>>()
+    if doc.kind()? is .Object {
+        loop {
+            let .Some(tf) = doc.next_field()? else { break () }
+            let tid: str = tf.key_str()?
+            let labels: Map<str, Judged> = Map.new<str, Judged>()
+            let lcur: std.json.Cursor = tf.value
+            if lcur.kind()? is .Object {
+                loop {
+                    let .Some(lf) = lcur.next_field()? else { break () }
+                    let jc: std.json.Cursor = lf.value
+                    labels.insert(lf.key_str()?, parse_judged(mut jc)?)
+                }
+            }
+            tasks.insert(tid, labels)
+        }
+    }
+    JudgeScores { tasks: tasks }
+}
+
+// ------------------------------------------------------------------- scoring
+
+priv fn stop_reason(r: Row) -> Option<str> {
+    if r.stopped is .Some(s) {
+        if !s.is_empty() { return .Some(s.clone()) }
+    }
+    if r.timed_out { return Option.Some("timeout") }
+    Option.None
+}
+
+/// The score an item gets: a judge override when present, else the automatic score.
+priv fn effective(it: Item, judged: Judged) -> Option<f64> {
+    match judged.values.lookup(it.id) {
+        .Some(.Null) => Option.None,
+        .Some(.Num { x }) => Option.Some(x),
+        .None => it.score,
+    }
+}
+
+/// A `guard` item (nothing was sent, the other alarm was kept) only counts once some
+/// other item scored: a run that did nothing must not collect points for harm it did not do.
+priv fn task_score(r: Row, judged: Judged) -> TaskScore {
+    let earned: f64 = 0.0
+    let total: f64 = 0.0
+    let pending: u64 = 0
+    let progress: bool = false
+    for it in r.rubric.view_of() {
+        if it.guard { continue }
+        if effective(it, judged) is .Some(x) {
+            if x > 0.0 { progress = true }
+        }
+    }
+    for it in r.rubric.view_of() {
+        total += it.points
+        match effective(it, judged) {
+            .None => pending += 1,
+            .Some(orig) => {
+                let s: f64 = if it.guard && !progress { 0.0 } else { orig }
+                let clamped: f64 = if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s }
+                earned += it.points * clamped
+            }
+        }
+    }
+    TaskScore {
+        score: if total != 0.0 { 100.0 * earned / total } else { 0.0 },
+        pending: pending,
+    }
+}
+
+priv fn fmt_fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+priv fn avg(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+priv fn find_row(run: Run, tid: str) -> Option<u64> {
+    let i: u64 = 0
+    for r in run.rows.view_of() {
+        if r.id == tid { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+/// `posixpath.basename`: everything after the last `/` (`/a/b/` gives `""`).
+priv fn base_name(p: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 47 { start = i + 1 }
+        i += 1
+    }
+    p[start..p.len()].clone()
+}
+
+priv fn current_dir() -> str needs { std.os.Libc } {
+    try { provide { std.sys.FsSys } { std.sys.cwd()? } } catch { std.sys.IoError { .. } => "." }
+}
+
+/// `os.path.abspath` without following symlinks.
+priv fn abs_path(p: str, cwd: str) -> str {
+    if std.path.is_abs(p) {
+        std.path.normalize(p)
+    } else {
+        std.path.normalize(std.path.join(cwd, p))
+    }
+}
+
+priv fn judged_for(
+    key: JudgeKey,
+    scores: JudgeScores,
+    tid: str,
+    dir: str,
+    cwd: str,
+) -> Judged {
+    let labels: Map<str, str> = key.tasks.lookup(tid) ?? Map.new<str, str>()
+    for lab in labels.keys_view() {
+        let dd: str = labels.lookup(lab) ?? ""
+        if abs_path(dd, cwd) == abs_path(dir, cwd) {
+            let per_task: Map<str, Judged> = scores.tasks.lookup(tid) ?? Map.new<str, Judged>()
+            return per_task.lookup(lab) ?? Judged { values: Map.new<str, ScoreVal>(), note: Option.None }
+        }
+    }
+    Judged { values: Map.new<str, ScoreVal>(), note: Option.None }
+}
+
+// ------------------------------------------------------------------- packets
+
+priv fn tok_label(i: u64) -> str {
+    std.text.from_scalar(65u32 + i.to_u32())
+}
+
+priv fn push_key_entry(mut entries: Vec<KeyEntry>, tid: str, labels: [str], order: [u64], dirs: [str]) {
+    let mapped: Vec<LabelDir> = Vec.new<LabelDir>()
+    for k in 0..order.len() {
+        mapped.push(LabelDir { label: labels[k].clone(), dir: dirs[order[k]].clone() })
+    }
+    entries.push(KeyEntry { tid: tid.clone(), entries: mapped })
+}
+
+priv fn dump_key_json(key: [KeyEntry]) -> str {
+    if key.len() == 0 { return "{}" }
+    let out: str = "{"
+    for i in 0..key.len() {
+        let e: KeyEntry = key[i].clone()
+        out.push("\n ")
+        out.push(json_quote(e.tid))
+        out.push(": {")
+        for k in 0..e.entries.len() {
+            let p: LabelDir = e.entries[k].clone()
+            if k > 0 { out.push(",") }
+            out.push("\n  ")
+            out.push(json_quote(p.label))
+            out.push(": ")
+            out.push(json_quote(p.dir))
+        }
+        out.push("\n }")
+        if i + 1 < key.len() { out.push(",") }
+    }
+    out.push("\n}")
+    out
+}
+
+/// `json.dumps(s, ensure_ascii=True)` for a string: quotes, C escapes and `\uXXXX`
+/// for every code point outside printable ASCII.
+priv fn json_quote(s: str) -> str {
+    let out: str = "\""
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 34u32 { out.push("\\\"") }
+        else if cp == 92u32 { out.push("\\\\") }
+        else if cp == 8u32 { out.push("\\b") }
+        else if cp == 12u32 { out.push("\\f") }
+        else if cp == 10u32 { out.push("\\n") }
+        else if cp == 13u32 { out.push("\\r") }
+        else if cp == 9u32 { out.push("\\t") }
+        else if cp < 32u32 || cp > 126u32 {
+            if cp <= 0xFFFFu32 {
+                push_u_escape(mut out, cp)
+            } else {
+                let v: u32 = cp - 0x10000u32
+                push_u_escape(mut out, 0xD800u32 + (v >> 10))
+                push_u_escape(mut out, 0xDC00u32 + (v & 0x3FFu32))
+            }
+        } else {
+            out.push_scalar(cp)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_u_escape(mut out: str, cp: u32) {
+    let hex: str = "0123456789abcdef"
+    out.push("\\u")
+    out.push_scalar(hex.byte(((cp >> 12) & 0xFu32).to_u64()).to_u32())
+    out.push_scalar(hex.byte(((cp >> 8) & 0xFu32).to_u64()).to_u32())
+    out.push_scalar(hex.byte(((cp >> 4) & 0xFu32).to_u64()).to_u32())
+    out.push_scalar(hex.byte((cp & 0xFu32).to_u64()).to_u32())
+}
+
+priv fn cmd_packets(dirs: [str], out: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all(out)?
+    let runs: Vec<Run> = Vec.new<Run>()
+    for d in dirs {
+        runs.push(parse_run(d)?)
+    }
+    let n: u64 = dirs.len()
+    let labels: Vec<str> = Vec.new<str>()
+    for i in 0..n {
+        labels.push(tok_label(i))
+    }
+    let order: Vec<u64> = Vec.new<u64>()
+    for i in 0..n {
+        order.push(i)
+    }
+    let task_ids: Vec<str> = Vec.new<str>()
+    for run in runs.view_of() {
+        for row in run.rows.view_of() {
+            if !task_ids.contains(row.id) {
+                task_ids.push(row.id.clone())
+            }
+        }
+    }
+    let key: Vec<KeyEntry> = Vec.new<KeyEntry>()
+    for tid in task_ids.view_of() {
+        let rng: std.rand.Rng = std.rand.seeded(std.time.wall_ns().to_u64())
+        rng.shuffle(mut order)
+        push_key_entry(mut key, tid, labels.view_of(), order.view_of(), dirs)
+        let lines: Vec<str> = Vec.new<str>()
+        for i in 0..n {
+            let lab: str = labels[i].clone()
+            let ridx: Option<u64> = find_row(runs[order[i]], tid)
+            if ridx is .None { continue }
+            let r: Row = runs[order[i]].rows[ridx ?? 0].clone()
+            if !r.has_rubric { continue }
+            if lines.is_empty() {
+                lines.push("# $tid")
+                lines.push("")
+                lines.push("Prompt: ${r.prompt}")
+                lines.push("")
+                lines.push("## Judge items")
+                lines.push("")
+                for it in r.rubric.view_of() {
+                    if it.kind == "judge" {
+                        lines.push("- `${it.id}` (${it.points_text} pt): ${it.rule}")
+                    }
+                }
+                lines.push("")
+                lines.push("Automatic items (already scored; override only if the evidence shows the score is wrong):")
+                lines.push("")
+                for it in r.rubric.view_of() {
+                    if it.kind != "judge" {
+                        lines.push("- `${it.id}` (${it.kind}, ${it.points_text} pt)")
+                    }
+                }
+                lines.push("")
+            }
+            lines.push("## Run $lab")
+            lines.push("")
+            let stopped_text: str = match stop_reason(r) {
+                .Some(s) => s,
+                .None => "no",
+            }
+            lines.push("Stopped: $stopped_text · wall ${r.wall_text}s · ${r.turns_text} model turns")
+            lines.push("")
+            let auto: Vec<str> = Vec.new<str>()
+            for it in r.rubric.view_of() {
+                if it.kind != "judge" {
+                    auto.push("${it.id}=${it.score_text}")
+                }
+            }
+            lines.push("Automatic scores: ${std.text.join(auto, ", ")}")
+            lines.push("")
+            for f in r.facts.view_of() {
+                lines.push("Fact `${f.key}`:")
+                lines.push("")
+                lines.push("```")
+                lines.push(f.text.clone())
+                lines.push("```")
+                lines.push("")
+            }
+            let reply_text: str = match r.reply {
+                .Some(t) => if t.is_empty() { "(no reply)" } else { t.clone() },
+                .None => "(no reply)",
+            }
+            lines.push("Reply:")
+            lines.push("")
+            lines.push("```")
+            lines.push(truncate_chars(reply_text, 4000))
+            lines.push("```")
+            lines.push("")
+            let shots: Vec<str> = Vec.new<str>()
+            shots.push("${tid}.png")
+            for ev in r.evidence.view_of() {
+                shots.push(ev.clone())
+            }
+            for s in shots.view_of() {
+                let src: str = std.path.join(dirs[order[i]], s)
+                if std.sys.Fs.exists(src)? {
+                    let dst: str = "$lab.$s"
+                    std.sys.Fs.copy_file(src, std.path.join(out, dst))?
+                    let tail: str = if s == "${tid}.png" { "  (final screen)" } else { "  (evidence after the run)" }
+                    lines.push("Screenshot: ${std.path.join(out, dst)}$tail")
+                }
+            }
+            lines.push("")
+        }
+        if !lines.is_empty() {
+            std.sys.write_text(std.path.join(out, "${tid}.md"), std.text.join(lines, "\n"))?
+        }
+    }
+    std.sys.write_text(std.path.join(out, "key.json"), dump_key_json(key.view_of()))?
+    std.sys.Stdio.write_out("packets: $out\n")?
+}
+
+/// Python's `s[:n]` on a string: the first `n` Unicode code points.
+priv fn truncate_chars(s: str, n: u64) -> str {
+    let out: str = ""
+    let seen: u64 = 0
+    for ch in s.chars() {
+        if seen == n { break () }
+        out.push_char(ch)
+        seen += 1
+    }
+    out
+}
+
+// -------------------------------------------------------------------- report
+
+priv fn category_index(mut by_cat: Vec<CategoryScores>, name: str, n: u64) -> u64 {
+    for i in 0..by_cat.len() {
+        if by_cat[i].name == name { return i }
+    }
+    let cols: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for _ in 0..n { cols.push(Vec.new<f64>()) }
+    by_cat.push(CategoryScores { name: name.clone(), cols: cols })
+    by_cat.len() - 1
+}
+
+priv fn cmd_report(
+    dirs: [str],
+    judge_opt: Option<str>,
+    out_opt: Option<str>,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let runs: Vec<Run> = Vec.new<Run>()
+    for d in dirs {
+        runs.push(parse_run(d)?)
+    }
+    let n: u64 = dirs.len()
+    let scores: JudgeScores = match judge_opt {
+        .Some(j) => parse_judge_scores(std.path.join(j, "scores.json"))?,
+        .None => JudgeScores { tasks: Map.new<str, Map<str, Judged>>() },
+    }
+    let key: JudgeKey = match judge_opt {
+        .Some(j) => parse_judge_key(std.path.join(j, "key.json"))?,
+        .None => JudgeKey { tasks: Map.new<str, Map<str, str>>() },
+    }
+    let cwd: str = current_dir()
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..n {
+        let m: Option<str> = runs[i].model.clone()
+        let name: str = match m {
+            .Some(x) => if !x.is_empty() { x } else { base_name(dirs[i]) },
+            .None => base_name(dirs[i]),
+        }
+        names.push(name)
+    }
+    let task_ids: Vec<str> = Vec.new<str>()
+    for run in runs.view_of() {
+        for row in run.rows.view_of() {
+            if row.has_rubric && !task_ids.contains(row.id) {
+                task_ids.push(row.id.clone())
+            }
+        }
+    }
+    let sums: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let walls: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let turns: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for _ in 0..n {
+        sums.push(Vec.new<f64>())
+        walls.push(Vec.new<f64>())
+        turns.push(Vec.new<f64>())
+    }
+    let by_cat: Vec<CategoryScores> = Vec.new<CategoryScores>()
+    let notes: Vec<str> = Vec.new<str>()
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# OpenPhoneUse graded benchmark")
+    lines.push("")
+    lines.push("| Task | Diff. | ${std.text.join(names, " | ")} |")
+    let sep_task: str = "|---|---|"
+    for _ in 0..n { sep_task.push("---|") }
+    lines.push(sep_task)
+    let sep: str = "|---|"
+    for _ in 0..n { sep.push("---|") }
+    for tid in task_ids.view_of() {
+        let cells: Vec<str> = Vec.new<str>()
+        let diff: str = ""
+        for i in 0..n {
+            let ridx: Option<u64> = find_row(runs[i], tid)
+            if ridx is .None {
+                cells.push("—")
+                continue
+            }
+            let r: Row = runs[i].rows[ridx ?? 0].clone()
+            diff = r.difficulty.clone()
+            let j: Judged = judged_for(key, scores, tid, dirs[i], cwd)
+            let ts: TaskScore = task_score(r, j)
+            sums[i].push(ts.score)
+            walls[i].push(r.wall_s)
+            turns[i].push(r.turns)
+            let ci: u64 = category_index(mut by_cat, r.category, n)
+            by_cat[ci].cols[i].push(ts.score)
+            let cell: str = fmt_fixed(ts.score, 0)
+            if stop_reason(r) is .Some(st) { cell.push(" ($st)") }
+            if ts.pending > 0 { cell.push(" [${ts.pending} unjudged]") }
+            cell.push(" · ${fmt_fixed(r.wall_s, 0)}s/${r.turns_text}t")
+            cells.push(cell)
+            if j.note is .Some(nt) {
+                notes.push("- **${tid} / ${names[i]}**: $nt")
+            }
+        }
+        let joined_cells: str = std.text.join(cells, " | ")
+        lines.push("| $tid | $diff | $joined_cells |")
+    }
+    let avg_cells: Vec<str> = Vec.new<str>()
+    for i in 0..n {
+        avg_cells.push("**${fmt_fixed(avg(sums[i].view_of()), 1)}**")
+    }
+    let joined_avg: str = std.text.join(avg_cells, " | ")
+    lines.push("| **Average** | | $joined_avg |")
+    lines.push("")
+    let joined_names: str = std.text.join(names, " | ")
+    lines.push("| Category | $joined_names |")
+    lines.push(sep.clone())
+    for c in by_cat.view_of() {
+        let cat_cells: Vec<str> = Vec.new<str>()
+        for col in c.cols.view_of() {
+            cat_cells.push(fmt_fixed(avg(col), 1))
+        }
+        let joined_cat: str = std.text.join(cat_cells, " | ")
+        lines.push("| ${c.name} | $joined_cat |")
+    }
+    lines.push("")
+    lines.push("| | $joined_names |")
+    lines.push(sep)
+    let wall_cells: Vec<str> = Vec.new<str>()
+    let turn_cells: Vec<str> = Vec.new<str>()
+    for i in 0..n {
+        wall_cells.push(fmt_fixed(avg(walls[i].view_of()), 0))
+        turn_cells.push(fmt_fixed(avg(turns[i].view_of()), 1))
+    }
+    let joined_wall: str = std.text.join(wall_cells, " | ")
+    let joined_turn: str = std.text.join(turn_cells, " | ")
+    lines.push("| Avg time per task (s) | $joined_wall |")
+    lines.push("| Avg model turns per task | $joined_turn |")
+    if !notes.is_empty() {
+        lines.push("")
+        lines.push("## Judge notes")
+        lines.push("")
+        for nt in notes.view_of() {
+            lines.push(nt.clone())
+        }
+    }
+    let text: str = std.text.join(lines, "\n")
+    if out_opt is .Some(p) {
+        std.sys.write_text(p, text.clone())?
+    }
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+// ----------------------------------------------------------------------- CLI
+
+priv fn run_cli(args: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, CliFault } {
+    let cmd: str = ""
+    let have_cmd: bool = false
+    let dirs: Vec<str> = Vec.new<str>()
+    let out_opt: Option<str> = Option.None
+    let judge_opt: Option<str> = Option.None
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--out" || a == "--judge" {
+            if i + 1 >= args.len() {
+                fail CliFault.Usage { msg: "expected one argument for $a", code: 2u8 }
+            }
+            let v: str = args[i + 1].clone()
+            if a == "--out" { out_opt = .Some(v) } else { judge_opt = .Some(v) }
+            i += 2
+        } else if a.starts_with("--out=") {
+            out_opt = .Some(a[6..].clone())
+            i += 1
+        } else if a.starts_with("--judge=") {
+            judge_opt = .Some(a[8..].clone())
+            i += 1
+        } else if a.starts_with("-") {
+            fail CliFault.Usage { msg: "unrecognized arguments: $a", code: 2u8 }
+        } else {
+            if !have_cmd {
+                cmd = a
+                have_cmd = true
+            } else {
+                dirs.push(a)
+            }
+            i += 1
+        }
+    }
+    if !have_cmd || dirs.is_empty() {
+        fail CliFault.Usage { msg: "usage: score packets DIR... --out DIR | score report DIR... [--judge DIR] [--out FILE]", code: 2u8 }
+    }
+    if cmd == "packets" {
+        match out_opt {
+            .Some(o) => cmd_packets(dirs.view_of(), o)?,
+            .None => fail CliFault.Usage { msg: "--out JUDGE_DIR is required", code: 1u8 },
+        }
+    } else if cmd == "report" {
+        cmd_report(dirs.view_of(), judge_opt, out_opt)?
+    } else {
+        fail CliFault.Usage { msg: "invalid choice: '$cmd' (choose from 'packets', 'report')", code: 2u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        try {
+            run_cli(args)?
+            0u8
+        } catch {
+            CliFault.Usage { msg, code } => {
+                std.sys.Stdio.eprintln(msg)
+                code
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("score: invalid JSON")
+                1u8
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("score: I/O error")
+                1u8
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- tests
+
+priv fn test_item(id: str, kind: str, points: f64, score: Option<f64>, guard: bool) -> Item {
+    Item {
+        id: id.clone(),
+        kind: kind.clone(),
+        points: points,
+        points_text: "${points}",
+        score: score,
+        score_text: "None",
+        guard: guard,
+        rule: "",
+    }
+}
+
+priv fn test_row(move rubric: Vec<Item>) -> Row {
+    Row {
+        id: "demo",
+        prompt: "Test",
+        category: "chat",
+        difficulty: "1",
+        wall_s: 305.0,
+        wall_text: "305",
+        turns: 1.0,
+        turns_text: "1",
+        rubric: rubric,
+        has_rubric: true,
+        facts: Vec.new<Fact>(),
+        reply: Option.None,
+        evidence: Vec.new<str>(),
+        stopped: Option.None,
+        timed_out: false,
+    }
+}
+
+priv fn test_judged() -> Judged {
+    Judged { values: Map.new<str, ScoreVal>(), note: Option.None }
+}
+
+test "guard item earns nothing when nothing else scored" {
+    let rubric: Vec<Item> = Vec.new<Item>()
+    rubric.push(test_item("ok", "reply", 1.0, Option.Some(0.0), false))
+    rubric.push(test_item("no-send", "trace", 1.0, Option.Some(1.0), true))
+    let ts: TaskScore = task_score(test_row(move rubric), test_judged())
+    assert ts.score == 0.0
+    assert ts.pending == 0
+}
+
+test "guard item counts once another item scored" {
+    let rubric: Vec<Item> = Vec.new<Item>()
+    rubric.push(test_item("ok", "reply", 1.0, Option.Some(1.0), false))
+    rubric.push(test_item("no-send", "trace", 1.0, Option.Some(1.0), true))
+    let ts: TaskScore = task_score(test_row(move rubric), test_judged())
+    assert ts.score == 100.0
+}
+
+test "judge override scores, unjudged items stay pending" {
+    let rubric: Vec<Item> = Vec.new<Item>()
+    rubric.push(test_item("names-time", "judge", 2.0, Option.None, false))
+    rubric.push(test_item("tile", "judge", 2.0, Option.None, false))
+    let values: Map<str, ScoreVal> = Map.new<str, ScoreVal>()
+    values.insert("names-time", ScoreVal.Num { x: 0.5 })
+    let judged: Judged = Judged { values: values, note: Option.None }
+    let ts: TaskScore = task_score(test_row(move rubric), judged)
+    assert ts.score == 25.0
+    assert ts.pending == 1
+}
+
+test "stop reason prefers a recorded stop and falls back to timeout" {
+    let mut_r: Row = test_row(Vec.new<Item>())
+    mut_r.stopped = .Some("stalled")
+    assert stop_reason(mut_r) is .Some(s) && s == "stalled"
+    mut_r.stopped = Option.Some("")
+    mut_r.timed_out = true
+    assert stop_reason(mut_r) is .Some(s) && s == "timeout"
+    mut_r.timed_out = false
+    assert stop_reason(mut_r) is .None
+}
+
+test "json_quote matches Python's ensure_ascii json.dumps" {
+    assert json_quote("a\"b\\c\n\t") == "\"a\\\"b\\\\c\\n\\t\""
+    assert json_quote("카") == "\"\\uce74\""
+    assert json_quote("😀") == "\"\\ud83d\\ude00\""
+}
+
+test "base name keeps Python basename behaviour" {
+    assert base_name("/a/b/c.txt") == "c.txt"
+    assert base_name("/a/b/") == ""
+    assert base_name("/") == ""
+    assert base_name("x") == "x"
+}
+
+test "fixed formatting rounds ties to even like Python format" {
+    assert fmt_fixed(12.25, 1) == "12.2"
+    assert fmt_fixed(12.75, 1) == "12.8"
+    assert fmt_fixed(2.5, 0) == "2"
+    assert fmt_fixed(305.0, 0) == "305"
+}
+
+test "key json matches json.dump(indent=1)" {
+    let entries: Vec<LabelDir> = Vec.new<LabelDir>()
+    entries.push(LabelDir { label: "A", dir: "/tmp/run" })
+    let key: Vec<KeyEntry> = Vec.new<KeyEntry>()
+    key.push(KeyEntry { tid: "demo", entries: entries })
+    assert dump_key_json(key.view_of()) == "{\n \"demo\": {\n  \"A\": \"/tmp/run\"\n }\n}"
+}
+
+test "reply truncation counts code points, not bytes" {
+    assert truncate_chars("가나다라", 2) == "가나"
+    assert truncate_chars("abc", 5) == "abc"
+    assert truncate_chars("가나다", 0) == ""
+}
